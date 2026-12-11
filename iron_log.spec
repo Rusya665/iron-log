@@ -23,6 +23,7 @@ a = Analysis(
         'core.plan_generator',
         'core.xlsx_generator',
         'core.profile_manager',
+        'core.session_loader',
         'core.config',
         'core.updater',
         'core.version',

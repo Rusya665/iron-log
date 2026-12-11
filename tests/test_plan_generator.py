@@ -414,6 +414,117 @@ USER_DATA = {
         finally:
             shutil.rmtree(temp_dir)
 
+    def test_cross_year_linked_planning_and_write_isolation(self) -> None:
+        """Planning from 2027/sessions.py reads 2025-2026 baseline and writes only to 2027/sessions.py."""
+        from core.plan_generator import write_planned_sessions
+
+        temp_dir = tempfile.mkdtemp()
+        dir_26 = os.path.join(temp_dir, "2025-2026")
+        dir_27 = os.path.join(temp_dir, "2027")
+        os.makedirs(dir_26, exist_ok=True)
+        os.makedirs(dir_27, exist_ok=True)
+        f26 = os.path.join(dir_26, "sessions.py")
+        f27 = os.path.join(dir_27, "sessions.py")
+
+        content_26 = """from core.models import Exercise, Log
+from core.standards import *
+SESSIONS_OWNER = "Athlete"
+USER_SEX = "male"
+BODYMASS_LOG = {"2026-12-27": 86.0}
+day = "day"
+squat = SQUAT
+bench_press = BENCH_PRESS
+EXERCISE_REGISTRY = [Exercise(squat), Exercise(bench_press)]
+USER_DATA = {
+    "2026-12-27": {  # Day 1
+        day: 1,
+        squat: Log([5, 5, 5], [100, 100, 100]),
+    },
+    "2026-12-29": {  # Day 2
+        day: 2,
+        bench_press: Log([5, 5, 5], [80, 80, 80]),
+    },
+    "2026-12-31": {  # Day 3
+        day: 3,
+        squat: Log([5, 5, 5], [90, 90, 90]),
+        bench_press: Log([5, 5, 5], [75, 75, 75]),
+    },
+}
+"""
+        content_27 = """from core.models import Exercise, Log
+from core.standards import *
+LINKED_SESSIONS = ["../2025-2026/sessions.py"]
+SESSIONS_OWNER = "Athlete"
+USER_SEX = "male"
+BODYMASS_LOG = {}
+day = "day"
+squat = SQUAT
+EXERCISE_REGISTRY = [Exercise(squat)]
+USER_DATA = {
+}
+"""
+        try:
+            with open(f26, "w", encoding="utf-8") as f:
+                f.write(content_26)
+            with open(f27, "w", encoding="utf-8") as f:
+                f.write(content_27)
+
+            planned = build_planned_sessions(f27, [3])
+            self.assertEqual(len(planned), 1)
+            self.assertEqual(planned[0].day_number, 3)
+            vars_planned = {e.var_name for e in planned[0].exercises}
+            self.assertIn("bench_press", vars_planned)
+
+            write_planned_sessions(f27, planned)
+
+            with open(f26, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), content_26)
+            with open(f27, "r", encoding="utf-8") as f:
+                written_27 = f.read()
+            self.assertIn("bench_press", written_27.lower())
+            self.assertIn("# Day 3", written_27)
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_cross_year_pre_deload_baseline(self) -> None:
+        """restore_pre_deload on 2027/sessions.py skips deload in 2025-2026 and finds clean baseline."""
+        temp_dir = tempfile.mkdtemp()
+        dir_26 = os.path.join(temp_dir, "2025-2026")
+        dir_27 = os.path.join(temp_dir, "2027")
+        os.makedirs(dir_26, exist_ok=True)
+        os.makedirs(dir_27, exist_ok=True)
+        f26 = os.path.join(dir_26, "sessions.py")
+        f27 = os.path.join(dir_27, "sessions.py")
+
+        try:
+            with open(f26, "w", encoding="utf-8") as f:
+                f.write("""from core.models import Log
+day = "day"
+bench_press = "bench-press"
+USER_DATA = {
+    "2026-12-15": {  # Day 3
+        day: 3,
+        bench_press: Log([4, 4, 4], [100, 100, 100]),
+    },
+    "2026-12-22": {  # Day 3
+        day: 3,
+        bench_press: Log([3, 3, 3], [70, 70, 70]),  # deload
+    },
+}
+""")
+            with open(f27, "w", encoding="utf-8") as f:
+                f.write("""from core.models import Log
+LINKED_SESSIONS = ["../2025-2026/sessions.py"]
+day = "day"
+bench_press = "bench-press"
+USER_DATA = {}
+""")
+            restored = build_pre_deload_baseline(f27, [3], 90.0, step_kg=2.5)
+            self.assertEqual(len(restored), 1)
+            self.assertEqual(restored[0].exercises[0].mass, "90")
+        finally:
+            shutil.rmtree(temp_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

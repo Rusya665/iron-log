@@ -29,6 +29,11 @@ from core.plan_generator import (
     write_planned_sessions,
 )
 from core.profile_manager import Profile, ProfileManager
+from core.session_loader import (
+    LoadedSessionChain,
+    get_chain_deload_dates,
+    load_session_chain,
+)
 from core.standards import EXERCISE_STANDARDS, get_tiered_standards
 from core.updater import (
     download_and_install_update,
@@ -77,33 +82,44 @@ class WebViewBridgeApi:
         sessions_file = getattr(p, "sessions_file", None) or os.path.join(s, "sessions.py")
         return sessions_file, s
 
-    def _load_sessions(self, p: Profile) -> Tuple[Optional[Any], str]:
+    def _load_session_chain(self, p: Profile) -> Tuple[Optional[LoadedSessionChain], str]:
         """
-        Dynamically import or reload the user's sessions.py module from their profile directory.
+        Load active profile's sessions.py and recursively resolve LINKED_SESSIONS.
 
         :param p: Target user profile instance.
-        :return: Tuple containing loaded module (or None) and absolute sessions.py file path.
+        :return: Tuple containing LoadedSessionChain (or None) and head sessions.py path.
         """
         self._last_sessions_error = None
-        sessions_file, sessions_dir = self._resolve_sessions_file(p)
+        if "_load_sessions" in self.__dict__:
+            sess, file_path = self._load_sessions(p)
+            if not sess:
+                return None, file_path
+            u_data = dict(getattr(sess, "USER_DATA", {}) or {})
+            bm_log = dict(getattr(sess, "BODYMASS_LOG", {}) or {})
+            ex_reg = list(getattr(sess, "EXERCISE_REGISTRY", []) or [])
+            clin = dict(getattr(sess, "CLINICAL_HISTORY", {}) or {})
+            return LoadedSessionChain(
+                head_file=file_path,
+                head_module=sess,
+                ordered_files=[file_path] if file_path else [],
+                head_user_data=u_data,
+                head_bodymass_log=bm_log,
+                merged_user_data=u_data,
+                merged_bodymass_log=bm_log,
+                merged_exercise_registry=ex_reg,
+                merged_clinical_history=clin,
+                owner=getattr(sess, "SESSIONS_OWNER", "N/A"),
+                sex=getattr(sess, "USER_SEX", "male"),
+            ), file_path
+
+        sessions_file, _ = self._resolve_sessions_file(p)
         if not sessions_file or not os.path.exists(sessions_file):
+            sys.modules.pop("sessions", None)
             self._last_sessions_error = f"sessions.py not found at {sessions_file}"
             return None, sessions_file
-
-        if sessions_dir and sessions_dir not in sys.path:
-            sys.path.insert(0, sessions_dir)
-
-        importlib.invalidate_caches()
         try:
-            spec = importlib.util.spec_from_file_location("sessions", sessions_file)
-            if spec is None or spec.loader is None:
-                sys.modules.pop("sessions", None)
-                self._last_sessions_error = f"Could not create module spec for {sessions_file}"
-                return None, sessions_file
-            sess = importlib.util.module_from_spec(spec)
-            sys.modules["sessions"] = sess
-            spec.loader.exec_module(sess)
-            return sess, sessions_file
+            chain = load_session_chain(sessions_file)
+            return chain, chain.head_file
         except SyntaxError as e:
             sys.modules.pop("sessions", None)
             line_info = f" line {e.lineno}" if e.lineno else ""
@@ -120,6 +136,11 @@ class WebViewBridgeApi:
             exc_name = type(e).__name__
             self._last_sessions_error = f"{exc_name} in sessions.py{line_info}: {e}"
             return None, sessions_file
+
+    def _load_sessions(self, p: Profile) -> Tuple[Optional[Any], str]:
+        """Backward-compatible wrapper returning head sessions module and path."""
+        chain, file_path = self._load_session_chain(p)
+        return (chain.head_module if chain else None), file_path
 
     def open_planner_window(self) -> Dict[str, Any]:
         """
@@ -160,6 +181,7 @@ class WebViewBridgeApi:
             "show_pr": getattr(p, "show_pr", True) if p else True,
             "show_standards": getattr(p, "show_standards", True) if p else True,
             "show_milestones": getattr(p, "show_milestones", True) if p else True,
+            "plot_linked_history": getattr(p, "plot_linked_history", True) if p else True,
         }
 
     def toggle_setting(self, setting_name: str) -> Dict[str, Any]:
@@ -232,25 +254,29 @@ class WebViewBridgeApi:
             except Exception as e:
                 print(f"Could not auto-create sessions.py: {e}")
 
+        parent_gym = os.path.join(os.path.dirname(os.path.abspath(s_dir)), "gym")
+        default_output_dir = parent_gym if os.path.isdir(parent_gym) else os.path.join(s_dir, "gym")
+
         if is_edit and 0 <= index < len(self.manager.profiles):
             existing = self.manager.profiles[index]
             new_p = Profile(
                 name=name,
                 sessions_dir=s_dir,
-                output_dir=existing.output_dir if (existing.output_dir and os.path.isabs(existing.output_dir)) else os.path.join(s_dir, "gym"),
+                output_dir=existing.output_dir if (existing.output_dir and os.path.isabs(existing.output_dir)) else default_output_dir,
                 age=existing.age,
                 sex=sex,
                 mass=existing.mass,
                 show_pr=existing.show_pr,
                 show_standards=existing.show_standards,
                 show_milestones=existing.show_milestones,
+                plot_linked_history=getattr(existing, "plot_linked_history", True),
             )
             self.manager.update_profile(index, new_p)
         else:
             new_p = Profile(
                 name=name,
                 sessions_dir=s_dir,
-                output_dir=os.path.join(s_dir, "gym"),
+                output_dir=default_output_dir,
                 sex=sex,
             )
             self.manager.add_profile(new_p)
@@ -371,13 +397,13 @@ class WebViewBridgeApi:
         if not p:
             return {"success": False, "error": "No profile selected"}
 
-        sess, file_path = self._load_sessions(p)
-        if not sess:
+        chain, file_path = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or f"sessions.py not found at {file_path}"}
 
-        user_data = getattr(sess, "USER_DATA", {})
-        bm_log = getattr(sess, "BODYMASS_LOG", {})
-        stats = calculate_gym_stats(user_data)
+        user_data = chain.merged_user_data
+        bm_log = chain.merged_bodymass_log
+        stats = calculate_gym_stats(user_data, deload_dates=get_chain_deload_dates(chain.ordered_files))
 
         date_pat = re.compile(r"^\d{4}-\d{2}-\d{2}$")
         sorted_dates = sorted([d for d in user_data.keys() if date_pat.match(d)], reverse=True)
@@ -483,9 +509,9 @@ class WebViewBridgeApi:
             return self._cached_user_mass
 
         mass_val = None
-        sess, _ = self._load_sessions(p)
-        if sess:
-            bm_log = getattr(sess, "BODYMASS_LOG", {})
+        chain, _ = self._load_session_chain(p)
+        if chain:
+            bm_log = chain.merged_bodymass_log
             if bm_log:
                 for d in sorted(bm_log.keys(), reverse=True):
                     bm_data = bm_log[d]
@@ -555,9 +581,19 @@ class WebViewBridgeApi:
         if not p:
             return {"success": False, "error": "No profile"}
 
-        sess, _ = self._load_sessions(p)
-        if not sess:
+        chain, _ = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
+
+        plot_linked = getattr(p, "plot_linked_history", True)
+        if plot_linked or not chain.head_user_data:
+            plot_user_data = chain.merged_user_data
+            plot_bm_log = chain.merged_bodymass_log
+            plot_scope = "Full Linked History"
+        else:
+            plot_user_data = chain.head_user_data
+            plot_bm_log = chain.get_scoped_bodymass_log()
+            plot_scope = "Current Folder Only (All-Time PRs)"
 
         processor = None
         try:
@@ -565,14 +601,18 @@ class WebViewBridgeApi:
             filename = os.path.join(p.output_dir, f"Training_Log_{timestamp}.xlsx")
             processor = TrainingLogProcessor(
                 filename,
-                sess.EXERCISE_REGISTRY,
-                sess.USER_DATA,
-                sess.BODYMASS_LOG,
+                chain.merged_exercise_registry,
+                plot_user_data,
+                plot_bm_log,
                 p.to_dict(),
+                all_time_user_data=chain.merged_user_data,
+                all_time_bodymass_log=chain.merged_bodymass_log,
+                source_files=chain.ordered_files,
+                plot_scope=plot_scope,
             )
             processor.validate_data()
             processor.write_headers()
-            processor.process_data(sess.USER_DATA)
+            processor.process_data(plot_user_data)
             processor.write_calculations()
             processor.generate_charts()
             processor.write_definitions()
@@ -623,8 +663,8 @@ class WebViewBridgeApi:
         p = self.manager.get_active_profile()
         if not p:
             return {"success": False, "error": "No active profile"}
-        sess, _ = self._load_sessions(p)
-        if not sess:
+        chain, _ = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
 
         dummy_path = os.path.join(tempfile.gettempdir(), "_ironlog_validate_dummy.xlsx")
@@ -632,16 +672,16 @@ class WebViewBridgeApi:
         try:
             processor = TrainingLogProcessor(
                 dummy_path,
-                sess.EXERCISE_REGISTRY,
-                sess.USER_DATA,
-                sess.BODYMASS_LOG,
+                chain.merged_exercise_registry,
+                chain.merged_user_data,
+                chain.merged_bodymass_log,
                 p.to_dict(),
             )
             processor.validate_data()
 
             date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}$")
             none_mass_dates = [
-                d for d, v in getattr(sess, "BODYMASS_LOG", {}).items()
+                d for d, v in chain.head_bodymass_log.items()
                 if date_pattern.match(d) and isinstance(v, dict) and v.get("mass") is None
             ]
 
@@ -679,13 +719,13 @@ class WebViewBridgeApi:
         if not sessions_file or not os.path.exists(sessions_file):
             return {"success": False, "error": f"sessions.py not found at {sessions_file}"}
 
-        sess, _ = self._load_sessions(p)
-        if not sess:
+        chain, _ = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
 
         date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-        user_dates = {k for k in getattr(sess, "USER_DATA", {}).keys() if date_pattern.match(k)}
-        existing_dates = set(getattr(sess, "BODYMASS_LOG", {}).keys())
+        user_dates = {k for k in chain.head_user_data.keys() if date_pattern.match(k)}
+        existing_dates = set(chain.head_bodymass_log.keys())
         missing = sorted(user_dates - existing_dates)
 
         if not missing:
@@ -725,13 +765,13 @@ class WebViewBridgeApi:
         p = self.manager.get_active_profile()
         if not p:
             return {"success": False, "error": "No active profile"}
-        sess, _ = self._load_sessions(p)
-        if not sess:
+        chain, _ = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
 
         date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}$")
         none_entries = sorted([
-            d for d, v in getattr(sess, "BODYMASS_LOG", {}).items()
+            d for d, v in chain.head_bodymass_log.items()
             if date_pattern.match(d) and isinstance(v, dict) and v.get("mass") is None
         ])
         return {"success": True, "entries": none_entries}
@@ -796,11 +836,11 @@ class WebViewBridgeApi:
         if not p:
             return {"success": False, "error": "No profile"}
 
-        sess, file_path = self._load_sessions(p)
-        if not sess:
+        chain, file_path = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
 
-        user_data = getattr(sess, "USER_DATA", {})
+        user_data = chain.merged_user_data
         N, last_day_int = detect_cycle(user_data)
         if N is None:
             return {"success": False, "error": "Could not detect your split cycle yet."}
@@ -852,11 +892,11 @@ class WebViewBridgeApi:
         if not p:
             return {"success": False, "error": "No profile"}
 
-        sess, file_path = self._load_sessions(p)
-        if not sess:
+        chain, file_path = self._load_session_chain(p)
+        if not chain:
             return {"success": False, "error": self._last_sessions_error or "Could not load sessions.py"}
 
-        user_data = getattr(sess, "USER_DATA", {})
+        user_data = chain.merged_user_data
         N, last_day_int = detect_cycle(user_data)
         if not day_numbers:
             if N is None:

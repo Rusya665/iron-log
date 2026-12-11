@@ -46,6 +46,7 @@ class Profile:
         show_pr: bool = True,
         show_standards: bool = True,
         show_milestones: bool = True,
+        plot_linked_history: bool = True,
     ) -> None:
         self.name: str = name
         clean_dir = (sessions_dir or "").strip(" '\"")
@@ -59,6 +60,7 @@ class Profile:
         self.show_pr: bool = show_pr
         self.show_standards: bool = show_standards
         self.show_milestones: bool = show_milestones
+        self.plot_linked_history: bool = plot_linked_history
 
     def to_dict(self) -> dict:
         """
@@ -76,6 +78,7 @@ class Profile:
             "show_pr": self.show_pr,
             "show_standards": self.show_standards,
             "show_milestones": self.show_milestones,
+            "plot_linked_history": self.plot_linked_history,
         }
 
 

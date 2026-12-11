@@ -110,6 +110,10 @@ class TrainingLogProcessor:
         user_data: Dict[str, Dict[str, Log]],
         bodymass_log: Dict[str, Any],
         user_profile: Optional[Dict[str, Any]] = None,
+        all_time_user_data: Optional[Dict[str, Dict[str, Log]]] = None,
+        all_time_bodymass_log: Optional[Dict[str, Any]] = None,
+        source_files: Optional[List[str]] = None,
+        plot_scope: Optional[str] = None,
     ) -> None:
         """
         Initialize the TrainingLogProcessor with session datasets and formatting configs.
@@ -119,12 +123,22 @@ class TrainingLogProcessor:
         :param user_data: User workout logs keyed by date.
         :param bodymass_log: Historical body mass and measurement logs keyed by date.
         :param user_profile: User profile dictionary containing metadata and preferences.
+        :param all_time_user_data: Optional full-history workout logs for PRs and milestone tiers.
+        :param all_time_bodymass_log: Optional full-history body mass log for PRs and milestone tiers.
+        :param source_files: Optional ordered list of sessions.py file paths used to build this log.
+        :param plot_scope: Optional label describing the active history scope.
         :return: None.
         """
         self.output_path = output_path
         self.exercises = exercises
         self.user_data = user_data
         self.bodymass_log = bodymass_log
+        self.all_time_user_data = all_time_user_data if all_time_user_data is not None else user_data
+        self.all_time_bodymass_log = (
+            all_time_bodymass_log if all_time_bodymass_log is not None else bodymass_log
+        )
+        self.source_files = list(source_files) if source_files else []
+        self.plot_scope = plot_scope
         self.user_profile = user_profile or {}
         self.metrics = METRICS_CONFIG
 
@@ -427,7 +441,7 @@ class TrainingLogProcessor:
         is_weighted_ex = {
             ex.id: any(
                 day_data.get(ex.id) and day_data[ex.id].mass and max(day_data[ex.id].mass) > 0
-                for day_data in data.values()
+                for day_data in self.all_time_user_data.values()
             )
             for ex in self.exercises
         }
@@ -435,7 +449,7 @@ class TrainingLogProcessor:
         final_level = {ex.id: -1 for ex in self.exercises}
         for ex in self.exercises:
             weighted_mode = is_weighted_ex[ex.id]
-            for date_str_pre, day_data_pre in data.items():
+            for date_str_pre, day_data_pre in self.all_time_user_data.items():
                 if ex.id not in day_data_pre:
                     continue
                 log_pre = day_data_pre[ex.id]
@@ -446,7 +460,12 @@ class TrainingLogProcessor:
                     continue
                 cap_pre = max(log_pre.reps) if is_bw_pre else calc_brzycki(log_pre)
                 _, lv = self._resolve_strength_tier(
-                    ex.id, date_str_pre, cap_pre, sex, weighted=weighted_mode
+                    ex.id,
+                    date_str_pre,
+                    cap_pre,
+                    sex,
+                    weighted=weighted_mode,
+                    bodymass_log=self.all_time_bodymass_log,
                 )
                 if lv > final_level[ex.id]:
                     final_level[ex.id] = lv
@@ -678,17 +697,19 @@ class TrainingLogProcessor:
         score: float,
         sex: Optional[str],
         weighted: bool,
+        bodymass_log: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, int]:
         """Resolve highest achieved tier label and 0-based index (or ('Untrained', -1))."""
+        bm_log = bodymass_log if bodymass_log is not None else self.bodymass_log
         eli_val = get_exercise_standard(
-            ex_id, date_str, self.bodymass_log, "Elite", sex=sex, weighted=weighted
+            ex_id, date_str, bm_log, "Elite", sex=sex, weighted=weighted
         )
         if eli_val == 0:
             return "Untrained", -1
 
         for idx, (lvl_name, _, _) in reversed(list(enumerate(self.levels))):
             std_val = get_exercise_standard(
-                ex_id, date_str, self.bodymass_log, lvl_name, sex=sex, weighted=weighted
+                ex_id, date_str, bm_log, lvl_name, sex=sex, weighted=weighted
             )
             if (std_val > 0 or idx == 0) and score >= std_val:
                 return lvl_name, idx
@@ -708,7 +729,7 @@ class TrainingLogProcessor:
             for ex in exercises:
                 max_mass = 0
                 pr_date = None
-                for date_str, day_data in self.user_data.items():
+                for date_str, day_data in self.all_time_user_data.items():
                     if ex.id not in day_data:
                         continue
                     session_day = self._get_session_day(day_data)
@@ -754,6 +775,7 @@ class TrainingLogProcessor:
                     max_mass,
                     self.user_profile.get("sex"),
                     weighted=max_mass > 0,
+                    bodymass_log=self.all_time_bodymass_log,
                 )
                 ws.write(row, col_offset, ex.display_name)
                 ws.write(row, col_offset + 1, max_mass)
@@ -931,26 +953,6 @@ class TrainingLogProcessor:
         )
         cursor_left += self._pixels_to_rows(h_summary) + 2
 
-        vol_chart = self.wb.add_chart({"type": "line"})
-        vol_chart.set_title({"name": "Daily Total Volume"})
-        vol_chart.set_size({"width": w_summary, "height": h_summary})
-        vol_chart.set_x_axis({"date_axis": True})
-        vol_chart.set_y_axis({"name": "Volume", "major_gridlines": {"visible": True}})
-        vol_chart.show_blanks_as("span")
-        vol_chart.add_series(
-            {
-                "name": "Daily Volume",
-                "categories": ["Data_Log", 2, 0, self.row_cursor - 1, 0],
-                "values": ["Data_Log", 2, 1, self.row_cursor - 1, 1],
-                "line": {"color": "#4F81BD", "width": 2.25},
-                "marker": {"type": "none"},
-            }
-        )
-        self.ws_charts.insert_chart(f"{left_col_letter}{cursor_left + 1}", vol_chart)
-
-        vol_chart_row = cursor_left
-        cursor_left += self._pixels_to_rows(h_summary) + 2
-
         pie_chart = self.wb.add_chart({"type": "pie"})
         pie_chart.set_title({"name": "Total Volume Distribution"})
         pie_chart.set_size({"width": w_pie, "height": h_pie})
@@ -985,34 +987,7 @@ class TrainingLogProcessor:
         self.ws_charts.insert_chart(f"{right_col_letter}{cursor_right + 1}", col_chart)
         cursor_right += self._pixels_to_rows(h_col) + 2
 
-        target_row = max(cursor_right, vol_chart_row)
-
-        int_chart = self.wb.add_chart({"type": "line"})
-        int_chart.set_title({"name": "Daily Relative Intensity (Avg Effort)"})
-        int_chart.set_size({"width": w_summary, "height": h_summary})
-        int_chart.set_x_axis({"date_axis": True})
-        int_chart.set_y_axis(
-            {
-                "name": "Intensity (%)",
-                "major_gridlines": {"visible": True},
-                "min": 0,
-                "max": 1.0,
-            }
-        )
-        int_chart.show_blanks_as("span")
-        int_chart.add_series(
-            {
-                "name": "Daily Intensity",
-                "categories": ["Data_Log", 2, 0, self.row_cursor - 1, 0],
-                "values": ["Data_Log", 2, 3, self.row_cursor - 1, 3],
-                "line": {"color": "#C0504D", "width": 2.25},
-                "marker": {"type": "none"},
-            }
-        )
-        self.ws_charts.insert_chart(f"{right_col_letter}{target_row + 1}", int_chart)
-        cursor_right = target_row + self._pixels_to_rows(h_summary) + 2
-
-        # Training Day pattern chart (only if Day data exists)
+        # Training Day pattern chart placed directly below Weekly Consistency in the right column
         if getattr(self, "td_total_rows", 0) > 0:
             td_chart = self.wb.add_chart(
                 {"type": "scatter", "subtype": "straight_with_markers"}
@@ -1046,6 +1021,49 @@ class TrainingLogProcessor:
                 f"{right_col_letter}{cursor_right + 1}", td_chart
             )
             cursor_right += self._pixels_to_rows(CHART_CONFIG["column"]["height"]) + 2
+
+        vol_chart = self.wb.add_chart({"type": "line"})
+        vol_chart.set_title({"name": "Daily Total Volume"})
+        vol_chart.set_size({"width": w_summary, "height": h_summary})
+        vol_chart.set_x_axis({"date_axis": True})
+        vol_chart.set_y_axis({"name": "Volume", "major_gridlines": {"visible": True}})
+        vol_chart.show_blanks_as("span")
+        vol_chart.add_series(
+            {
+                "name": "Daily Volume",
+                "categories": ["Data_Log", 2, 0, self.row_cursor - 1, 0],
+                "values": ["Data_Log", 2, 1, self.row_cursor - 1, 1],
+                "line": {"color": "#4F81BD", "width": 2.25},
+                "marker": {"type": "none"},
+            }
+        )
+        self.ws_charts.insert_chart(f"{right_col_letter}{cursor_right + 1}", vol_chart)
+        cursor_right += self._pixels_to_rows(h_summary) + 2
+
+        int_chart = self.wb.add_chart({"type": "line"})
+        int_chart.set_title({"name": "Daily Relative Intensity (Avg Effort)"})
+        int_chart.set_size({"width": w_summary, "height": h_summary})
+        int_chart.set_x_axis({"date_axis": True})
+        int_chart.set_y_axis(
+            {
+                "name": "Intensity (%)",
+                "major_gridlines": {"visible": True},
+                "min": 0,
+                "max": 1.0,
+            }
+        )
+        int_chart.show_blanks_as("span")
+        int_chart.add_series(
+            {
+                "name": "Daily Intensity",
+                "categories": ["Data_Log", 2, 0, self.row_cursor - 1, 0],
+                "values": ["Data_Log", 2, 3, self.row_cursor - 1, 3],
+                "line": {"color": "#C0504D", "width": 2.25},
+                "marker": {"type": "none"},
+            }
+        )
+        self.ws_charts.insert_chart(f"{right_col_letter}{cursor_right + 1}", int_chart)
+        cursor_right += self._pixels_to_rows(h_summary) + 2
 
         chart_pos_y = max(cursor_left, cursor_right) + 5
 
@@ -1333,7 +1351,7 @@ class TrainingLogProcessor:
         :return: None.
         """
         self.ws_user_profile.set_column(0, 0, 25)
-        self.ws_user_profile.set_column(1, 1, 40)
+        self.ws_user_profile.set_column(1, 1, 65)
 
         self.ws_user_profile.write(0, 0, "Personal Data", self.style_def_header)
         self.ws_user_profile.write(0, 1, "", self.style_def_header)
@@ -1384,6 +1402,25 @@ class TrainingLogProcessor:
         for j, (label, value) in enumerate(gym_fields, start=start_row + 1):
             self.ws_user_profile.write(j, 0, label, self.style_def_text)
             self.ws_user_profile.write(j, 1, value, self.style_def_text)
+
+        src_start = start_row + len(gym_fields) + 3
+        self.ws_user_profile.write(src_start, 0, "Source Files", self.style_def_header)
+        self.ws_user_profile.write(src_start, 1, "", self.style_def_header)
+
+        src_fields: List[Tuple[str, str]] = [
+            ("Plot Scope", self.plot_scope or "Standard"),
+            ("Active File (Head)", self.source_files[-1] if self.source_files else "N/A"),
+        ]
+        ancestors = self.source_files[:-1] if len(self.source_files) > 1 else []
+        if ancestors:
+            for idx, anc in enumerate(ancestors, start=1):
+                src_fields.append((f"Linked File {idx}", anc))
+        else:
+            src_fields.append(("Linked Files", "None"))
+
+        for k, (label, value) in enumerate(src_fields, start=src_start + 1):
+            self.ws_user_profile.write(k, 0, label, self.style_def_text)
+            self.ws_user_profile.write(k, 1, value, self.style_def_text)
 
     def save(self) -> None:
         """

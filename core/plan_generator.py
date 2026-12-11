@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from core.session_loader import (
+    get_chain_deload_dates,
+    get_deload_dates_for_file,
+    load_session_chain,
+)
+
 # ---------------------------------------------------------------------------
 # Pre-compiled Regex Patterns for Performance
 # ---------------------------------------------------------------------------
@@ -255,6 +261,28 @@ def _resolve_alternating_items(
     return [swap_map.get(item[0], item) for item in latest]
 
 
+def _collect_chain_var_to_id(ordered_files: List[str], head_mod: Any) -> Dict[str, str]:
+    """Build variable-name to exercise-ID lookup across all modules in a session chain."""
+    import sys
+
+    var_to_id: Dict[str, str] = {}
+    for mod_path in ordered_files:
+        try:
+            m_obj = _load_sessions_module(mod_path)
+        except Exception:
+            continue
+        for attr in dir(m_obj):
+            val = getattr(m_obj, attr)
+            if (
+                isinstance(val, str)
+                and attr not in ("SESSIONS_OWNER", "USER_SEX", "day")
+                and not attr.startswith("_")
+            ):
+                var_to_id[attr] = val
+    sys.modules["sessions"] = head_mod
+    return var_to_id
+
+
 def build_planned_sessions(
     sessions_file_path: str, day_numbers: List[int]
 ) -> List[PlannedSession]:
@@ -267,38 +295,26 @@ def build_planned_sessions(
     """
     from core.standards import EXERCISE_STANDARDS
 
-    with open(sessions_file_path, "r", encoding="utf-8") as f:
-        content = f.read()
-        lines = content.splitlines()
-
-    # Attempt to load sessions module to get USER_DATA + EXERCISE_REGISTRY
-    sess_mod = _load_sessions_module(sessions_file_path)
+    chain = load_session_chain(sessions_file_path)
+    sess_mod = chain.head_module
 
     # Build display-name lookup from EXERCISE_STANDARDS
     id_to_name = {
         slug: info.get("name", slug) for slug, info in EXERCISE_STANDARDS.items()
     }
 
-    # Build var_name → exercise_id lookup from sessions module
-    var_to_id: dict[str, str] = {}
-    for attr in dir(sess_mod):
-        val = getattr(sess_mod, attr)
-        if (
-            isinstance(val, str)
-            and attr not in ("SESSIONS_OWNER", "USER_SEX")
-            and not attr.startswith("_")
-        ):
-            var_to_id[attr] = val  # e.g. "squat" → "squat" (the slug)
+    # Build var_name -> exercise_id lookup across all modules in the chain
+    var_to_id = _collect_chain_var_to_id(chain.ordered_files, sess_mod)
 
     # Collect per-day history within the current split (stopping at deload or split boundary)
-    deload_dates = get_deload_dates(sessions_file_path)
-    sorted_dates = sorted(sess_mod.USER_DATA.keys(), reverse=True)
+    deload_dates = get_chain_deload_dates(chain.ordered_files)
+    sorted_dates = sorted(chain.merged_user_data.keys(), reverse=True)
     day_histories: dict[int, List[List[Tuple[str, str, str, List[float], List[float]]]]] = {}
     day_ref_sets: dict[int, Set[str]] = {}
     stopped_days: Set[int] = set()
 
     for date_str in sorted_dates:
-        day_data = sess_mod.USER_DATA[date_str]
+        day_data = chain.merged_user_data[date_str]
         day_obj = day_data.get("day")
         is_deload = date_str in deload_dates
 
@@ -347,36 +363,41 @@ def build_planned_sessions(
         )
         parsed_blocks: dict[int, list] = {}
         last_seen_year: dict[int, str] = {}
-        line_idx = 0
-        while line_idx < len(lines):
-            line = lines[line_idx]
-            match = pattern.match(line)
-            if match:
-                indent = match.group(1)
-                year = match.group(2)
-                dn = int(match.group(3))
-                block_lines = []
-                idx2 = line_idx + 1
-                while idx2 < len(lines):
-                    l2 = lines[idx2]
-                    if l2.startswith(indent + "}") or l2.strip() == "},":
-                        parsed_blocks[dn] = block_lines
-                        last_seen_year[dn] = year
-                        break
-                    else:
-                        stripped = l2.split("#")[0].rstrip()
-                        if stripped.strip() and not l2.strip().startswith("#"):
-                            block_lines.append(stripped)
-                    idx2 += 1
-                line_idx = idx2
-            else:
-                line_idx += 1
+        for fp in chain.ordered_files:
+            if not os.path.exists(fp):
+                continue
+            with open(fp, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            line_idx = 0
+            while line_idx < len(lines):
+                line = lines[line_idx]
+                match = pattern.match(line)
+                if match:
+                    indent = match.group(1)
+                    year = match.group(2)
+                    dn = int(match.group(3))
+                    block_lines = []
+                    idx2 = line_idx + 1
+                    while idx2 < len(lines):
+                        l2 = lines[idx2]
+                        if l2.startswith(indent + "}") or l2.strip() == "},":
+                            parsed_blocks[dn] = block_lines
+                            last_seen_year[dn] = year
+                            break
+                        else:
+                            stripped = l2.split("#")[0].rstrip()
+                            if stripped.strip() and not l2.strip().startswith("#"):
+                                block_lines.append(stripped)
+                        idx2 += 1
+                    line_idx = idx2
+                else:
+                    line_idx += 1
 
         for dn in day_numbers:
             if dn not in baseline and dn in parsed_blocks:
                 baseline[dn] = {"_raw_lines": parsed_blocks[dn]}
 
-    suggested_dates = _next_date_after(sess_mod.USER_DATA, len(day_numbers))
+    suggested_dates = _next_date_after(chain.merged_user_data, len(day_numbers))
 
     planned: List[PlannedSession] = []
     for idx, dn in enumerate(day_numbers):
@@ -510,49 +531,43 @@ def build_pre_deload_baseline(
     """
     from core.standards import EXERCISE_STANDARDS
 
-    with open(sessions_file_path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
-
-    # -- load module for display-name + var_name resolution ------------------
-    sess_mod = _load_sessions_module(sessions_file_path)
+    chain = load_session_chain(sessions_file_path)
+    sess_mod = chain.head_module
 
     id_to_name = {
         slug: info.get("name", slug) for slug, info in EXERCISE_STANDARDS.items()
     }
-    var_to_id: dict[str, str] = {}
-    for attr in dir(sess_mod):
-        val = getattr(sess_mod, attr)
-        if (
-            isinstance(val, str)
-            and attr not in ("SESSIONS_OWNER", "USER_SEX")
-            and not attr.startswith("_")
-        ):
-            var_to_id[attr] = val
+    var_to_id = _collect_chain_var_to_id(chain.ordered_files, sess_mod)
 
-    # -- parse raw blocks in chronological order then reverse ----------------
+    # -- parse raw blocks in chronological order across chain, then reverse ---
     # Each entry: (date_str, day_number, raw_block_lines)
     all_blocks: list[tuple[str, int, list[str]]] = []
 
-    line_idx = 0
-    while line_idx < len(lines):
-        line = lines[line_idx]
-        m = _BLOCK_OPEN_RE.match(line)
-        if m:
-            indent = m.group(1)
-            date_str = m.group(2)
-            dn = int(m.group(3))
-            block_lines: list[str] = []
-            idx2 = line_idx + 1
-            while idx2 < len(lines):
-                l2 = lines[idx2]
-                if l2.startswith(indent + "}") or l2.strip() == "},":
-                    all_blocks.append((date_str, dn, block_lines))
-                    break
-                block_lines.append(l2)
-                idx2 += 1
-            line_idx = idx2
-        else:
-            line_idx += 1
+    for fp in chain.ordered_files:
+        if not os.path.exists(fp):
+            continue
+        with open(fp, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        line_idx = 0
+        while line_idx < len(lines):
+            line = lines[line_idx]
+            m = _BLOCK_OPEN_RE.match(line)
+            if m:
+                indent = m.group(1)
+                date_str = m.group(2)
+                dn = int(m.group(3))
+                block_lines: list[str] = []
+                idx2 = line_idx + 1
+                while idx2 < len(lines):
+                    l2 = lines[idx2]
+                    if l2.startswith(indent + "}") or l2.strip() == "},":
+                        all_blocks.append((date_str, dn, block_lines))
+                        break
+                    block_lines.append(l2)
+                    idx2 += 1
+                line_idx = idx2
+            else:
+                line_idx += 1
 
     # Walk newest-first, collecting compatible non-deload history per day
     all_blocks_rev = list(reversed(all_blocks))
@@ -600,7 +615,7 @@ def build_pre_deload_baseline(
             else:
                 day_histories[dn].append(items)
 
-    suggested_dates = _next_date_after(sess_mod.USER_DATA, len(day_numbers))
+    suggested_dates = _next_date_after(chain.merged_user_data, len(day_numbers))
     label = "restored" if scale_pct == 100.0 else f"{scale_pct:g}% of pre-deload"
     factor = scale_pct / 100.0
 
@@ -1041,48 +1056,30 @@ def get_deload_dates(sessions_file_path: str) -> Set[str]:
     :param sessions_file_path: Path to sessions.py file.
     :return: Set of date strings (YYYY-MM-DD).
     """
-    if not sessions_file_path or not os.path.exists(sessions_file_path):
-        return set()
-
-    date_re = re.compile(r'^\s*"(\d{4}-\d{2}-\d{2})"\s*:\s*\{')
-    deload_re = re.compile(r'#.*deload', re.IGNORECASE)
-
-    deload_dates: Set[str] = set()
-    current_date: Optional[str] = None
-
-    try:
-        with open(sessions_file_path, "r", encoding="utf-8") as f:
-            for line in f:
-                match = date_re.match(line)
-                if match:
-                    current_date = match.group(1)
-                elif current_date:
-                    if deload_re.search(line):
-                        deload_dates.add(current_date)
-                    if line.strip() in ("},", "}"):
-                        current_date = None
-    except Exception:
-        pass
-
-    return deload_dates
+    return get_deload_dates_for_file(sessions_file_path)
 
 
-def calculate_gym_stats(user_data: Dict[str, Any]) -> Dict[str, Any]:
+def calculate_gym_stats(
+    user_data: Dict[str, Any],
+    deload_dates: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
     """
     Calculate workout attendance totals, active split duration, and session breakdowns.
 
     :param user_data: Dictionary mapping workout date strings to session log mappings.
+    :param deload_dates: Optional pre-computed set of deload date strings across linked files.
     :return: Dictionary containing attendance counts and active split metadata.
     """
     import sys
     from core.models import Log
 
-    # Parse deload dates if we can resolve sessions.py
-    deload_dates: Set[str] = set()
-    if "sessions" in sys.modules:
-        sessions_file = getattr(sys.modules["sessions"], "__file__", None)
-        if sessions_file:
-            deload_dates = get_deload_dates(sessions_file)
+    # Parse deload dates if not explicitly provided
+    if deload_dates is None:
+        deload_dates = set()
+        if "sessions" in sys.modules:
+            sessions_file = getattr(sys.modules["sessions"], "__file__", None)
+            if sessions_file:
+                deload_dates = get_deload_dates(sessions_file)
 
     date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}$")
     sorted_dates = sorted([k for k in user_data.keys() if date_pattern.match(k)])

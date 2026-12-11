@@ -27,6 +27,11 @@ if PROJECT_ROOT not in sys.path:
 
 from core.models import Log
 from core.plan_generator import calculate_gym_stats
+from core.session_loader import (
+    extract_chain_comments,
+    get_chain_deload_dates,
+    load_session_chain,
+)
 from core.standards import EXERCISE_STANDARDS
 from core.profile_manager import PROFILES_FILE
 
@@ -204,19 +209,22 @@ def generate_classic_tracker(sessions_path: str, output_path: str, min_weeks: in
     :return: Absolute path of written Excel workbook.
     :raises ValueError: If no active split sessions are found in user data.
     """
-    # 1. Load user data and extract comments
-    mod = load_sessions_module(sessions_path)
-    user_data = getattr(mod, "USER_DATA", {})
-    comments_by_date_ex = extract_comments(sessions_path)
+    # 1. Load user data and extract comments across linked chain
+    chain = load_session_chain(sessions_path)
+    mod = chain.head_module
+    user_data = chain.merged_user_data
+    comments_by_date_ex = extract_chain_comments(chain.ordered_files)
 
     # Build var_name -> exercise_id map
     var_to_id: Dict[str, str] = {}
+    for slug in EXERCISE_STANDARDS.keys():
+        var_to_id[slug.replace("-", "_")] = slug
     for k, v in mod.__dict__.items():
         if isinstance(v, str) and not k.startswith("__"):
             var_to_id[k] = v
 
     # 2. Split Detection
-    stats = calculate_gym_stats(user_data)
+    stats = calculate_gym_stats(user_data, deload_dates=get_chain_deload_dates(chain.ordered_files))
     split_sessions = list(stats.get("split_sessions_dates", []))
     cycle_len = stats.get("cycle_length", 3) or 3
     split_start = stats.get("current_split_start")

@@ -106,6 +106,16 @@ class TestProfileManager(unittest.TestCase):
             core.profile_manager.LEGACY_CONFIG = orig_legacy
             core.profile_manager.ROOT_PROFILES_FILE = orig_root
 
+    def test_plot_linked_history_default_and_serialization(self) -> None:
+        """Verify plot_linked_history defaults to True and serializes cleanly."""
+        p = Profile(
+            name="Athlete",
+            sessions_dir=r"C:\Training\HEALTH\2025-2026",
+            output_dir=r"C:\Training\HEALTH\gym",
+        )
+        self.assertTrue(p.plot_linked_history)
+        self.assertTrue(p.to_dict()["plot_linked_history"])
+
 
 if __name__ == "__main__":
     unittest.main()

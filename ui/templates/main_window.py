@@ -1133,6 +1133,7 @@ HTML_TEMPLATE = f"""
                 <button type="button" class="menu-item" role="menuitem" id="optShowPR" onclick="toggleSetting('show_pr')">Show PRs: ON</button>
                 <button type="button" class="menu-item" role="menuitem" id="optShowStandards" onclick="toggleSetting('show_standards')">Show Standards: ON</button>
                 <button type="button" class="menu-item" role="menuitem" id="optShowMilestones" onclick="toggleSetting('show_milestones')">Show Milestones: ON</button>
+                <button type="button" class="menu-item" role="menuitem" id="optPlotLinkedHistory" onclick="toggleSetting('plot_linked_history')">Plot Linked History: ON</button>
             </div>
 
             <button type="button" class="menu-btn" id="mBtnProfiles" role="menuitem" aria-haspopup="menu" aria-expanded="false" popovertarget="menuProfiles" tabindex="-1">Profiles</button>
@@ -1741,6 +1742,7 @@ HTML_TEMPLATE = f"""
             document.getElementById("optShowPR").innerText = "Show PRs: " + (settings.show_pr ? "ON" : "OFF");
             document.getElementById("optShowStandards").innerText = "Show Standards: " + (settings.show_standards ? "ON" : "OFF");
             document.getElementById("optShowMilestones").innerText = "Show Milestones: " + (settings.show_milestones ? "ON" : "OFF");
+            document.getElementById("optPlotLinkedHistory").innerText = "Plot Linked History: " + (settings.plot_linked_history !== false ? "ON" : "OFF");
 
             // Populate Profiles Menu
             const pData = await pywebview.api.get_profiles();

@@ -1,25 +1,26 @@
+import os
 import sys
-sys.path.append('c:/Users/runiza/GoogleProjects/iron-log')
-import importlib.util
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 from collections import Counter, defaultdict
 from statistics import median
 
-spec = importlib.util.spec_from_file_location('sessions', 'g:/My Drive/2025 Health/sessions.py')
-sess = importlib.util.module_from_spec(spec)
-sys.modules['sessions'] = sess
-spec.loader.exec_module(sess)
-
 from core.models import Log
+from core.profile_manager import ProfileManager
 from core.standards import EXERCISE_STANDARDS
-from core.plan_generator import get_deload_dates
+from core.session_loader import get_chain_deload_dates, load_session_chain
 
 def clean_ex_name(slug: str) -> str:
     if slug in EXERCISE_STANDARDS:
         return EXERCISE_STANDARDS[slug].get("name", slug.replace("_", " ").replace("-", " ").title())
     return slug.replace("_", " ").replace("-", " ").title()
 
-user_data = sess.USER_DATA
-deload_dates = get_deload_dates('g:/My Drive/2025 Health/sessions.py')
+_prof = ProfileManager().get_active_profile()
+_sdir = _prof.sessions_dir if _prof else PROJECT_ROOT
+chain = load_session_chain(_sdir)
+user_data = chain.merged_user_data
+deload_dates = get_chain_deload_dates(chain.ordered_files)
 
 sorted_dates = sorted(user_data.keys())
 

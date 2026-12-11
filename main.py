@@ -25,39 +25,39 @@ def run_cli(args: argparse.Namespace) -> None:
     """
     from datetime import datetime
     from core.config import get_config
+    from core.session_loader import load_session_chain
     from core.xlsx_generator import TrainingLogProcessor
 
     config = get_config(reconfigure=args.reconfigure, cli_mode=True)
     sessions_dir = config.get("sessions_dir", "")
     output_dir = config.get("output_dir", "")
 
-    if sessions_dir not in sys.path:
-        sys.path.insert(0, sessions_dir)
-
     try:
-        import sessions
-    except ImportError:
-        print(f"CRITICAL ERROR: Could not import 'sessions.py' from {sessions_dir}")
+        chain = load_session_chain(sessions_dir)
+    except Exception as e:
+        print(f"CRITICAL ERROR: Could not load 'sessions.py' from {sessions_dir}: {e}")
         sys.exit(1)
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     filename = os.path.join(output_dir, f"Training_Log_{timestamp}.xlsx")
 
     user_profile = {
-        "name": getattr(sessions, "SESSIONS_OWNER", "N/A"),
-        "sex": getattr(sessions, "USER_SEX", "male"),
+        "name": chain.owner,
+        "sex": chain.sex,
     }
     app = TrainingLogProcessor(
         filename,
-        sessions.EXERCISE_REGISTRY,
-        sessions.USER_DATA,
-        sessions.BODYMASS_LOG,
+        chain.merged_exercise_registry,
+        chain.merged_user_data,
+        chain.merged_bodymass_log,
         user_profile=user_profile,
+        source_files=chain.ordered_files,
+        plot_scope="Full Linked History",
     )
     try:
         app.validate_data()
         app.write_headers()
-        app.process_data(sessions.USER_DATA)
+        app.process_data(chain.merged_user_data)
         app.write_calculations()
         app.generate_charts()
         app.write_definitions()

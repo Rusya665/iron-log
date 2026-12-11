@@ -17,8 +17,8 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from core.models import Log
-from core.plan_generator import get_deload_dates
 from core.profile_manager import ProfileManager
+from core.session_loader import get_chain_deload_dates, load_session_chain
 from core.standards import EXERCISE_STANDARDS
 
 
@@ -196,7 +196,11 @@ def main() -> None:
     # 1. Resolve sessions.py path from active profile
     pm = ProfileManager()
     profile = pm.get_active_profile()
-    sessions_dir = profile.sessions_dir if profile else os.path.join("G:\\My Drive", "2025 Health")
+    sessions_dir = (
+        profile.sessions_dir
+        if profile and profile.sessions_dir
+        else PROJECT_ROOT
+    )
     sessions_file = os.path.join(sessions_dir, "sessions.py")
 
     if not os.path.exists(sessions_file):
@@ -206,19 +210,12 @@ def main() -> None:
         print(f"Error: sessions.py not found at {sessions_file}")
         return
 
-    # 2. Import sessions dynamically
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("sessions", sessions_file)
-    if spec is None or spec.loader is None:
-        print("Error: Could not load spec for sessions.py")
-        return
-    sess = importlib.util.module_from_spec(spec)
-    sys.modules["sessions"] = sess
-    spec.loader.exec_module(sess)
+    # 2. Load session chain
+    chain = load_session_chain(sessions_file)
 
-    # 3. Compute deload dates and split text
-    deload_dates = get_deload_dates(sessions_file)
-    full_text = build_splits_report(sess.USER_DATA, deload_dates)
+    # 3. Compute deload dates and split text across chain
+    deload_dates = get_chain_deload_dates(chain.ordered_files)
+    full_text = build_splits_report(chain.merged_user_data, deload_dates)
 
     # 4. Print directly to terminal
     print(full_text)

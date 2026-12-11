@@ -265,6 +265,95 @@ class TestXlsxGenerator(unittest.TestCase):
         self.assertEqual(ws["I2"].value, "Intermediate")
         wb.close()
 
+    def test_scoped_data_log_preserves_all_time_personal_records(self) -> None:
+        """When plotting head-only Data_Log, Personal_Records still uses all_time_user_data."""
+        exercises = [Exercise(id="bench_press", display_name="Bench Press")]
+        head_data = {
+            "2027-01-05": {"day": 1, "bench_press": Log(reps=[5, 5], mass=[90.0, 90.0])},
+        }
+        all_time_data = {
+            "2026-11-19": {"day": "PR", "bench_press": Log(reps=[1], mass=[102.5])},
+            **head_data,
+        }
+        scoped_bm = {"2027-01-05": 86.0}
+        all_time_bm = {"2026-11-19": 86.5, "2027-01-05": 86.0}
+
+        processor = TrainingLogProcessor(
+            self.output_xlsx,
+            exercises,
+            head_data,
+            scoped_bm,
+            self.user_profile,
+            all_time_user_data=all_time_data,
+            all_time_bodymass_log=all_time_bm,
+        )
+        processor.validate_data()
+        processor.write_headers()
+        processor.process_data(head_data)
+        processor.write_calculations()
+        processor.generate_charts()
+        processor.write_definitions()
+        processor.write_personal_records()
+        processor.write_user_profile()
+        processor.save()
+
+        wb = openpyxl.load_workbook(self.output_xlsx)
+        ws_data = wb["Data_Log"]
+        # Only 1 workout date in Data_Log (row 3; rows 1-2 are headers)
+        self.assertEqual(ws_data.max_row, 3)
+        ws_pr = wb["Personal_Records"]
+        self.assertEqual(ws_pr["G2"].value, 102.5)
+        wb.close()
+
+    def test_source_files_in_user_profile_and_td_chart_order(self) -> None:
+        """Verify User_Profile lists source files and Training Day Pattern sits above Daily Intensity."""
+        src_files = [
+            r"C:\Training\2025-2026\sessions.py",
+            r"C:\Training\2027\sessions.py",
+        ]
+        processor = TrainingLogProcessor(
+            self.output_xlsx,
+            self.exercises,
+            self.user_data,
+            self.bodymass_log,
+            self.user_profile,
+            source_files=src_files,
+            plot_scope="Full Linked History",
+        )
+        processor.validate_data()
+        processor.write_headers()
+        processor.process_data(self.user_data)
+        processor.write_calculations()
+        processor.generate_charts()
+        processor.write_definitions()
+        processor.write_personal_records()
+        processor.write_user_profile()
+        processor.save()
+
+        wb = openpyxl.load_workbook(self.output_xlsx)
+        ws_prof = wb["User_Profile"]
+        prof_rows = [(ws_prof.cell(r, 1).value, ws_prof.cell(r, 2).value) for r in range(1, ws_prof.max_row + 1)]
+        flat_vals = {k: v for k, v in prof_rows if k is not None}
+        self.assertEqual(flat_vals.get("Plot Scope"), "Full Linked History")
+        self.assertEqual(flat_vals.get("Active File (Head)"), src_files[-1])
+        self.assertEqual(flat_vals.get("Linked File 1"), src_files[0])
+
+        ws_charts = wb["Progress_Charts"]
+        chart_rows = {}
+        for ch in ws_charts._charts:
+            try:
+                title = ch.title.tx.rich.p[0].r[0].t
+            except Exception:
+                title = ""
+            chart_rows[title] = ch.anchor._from.row
+        self.assertIn("Training Day Pattern", chart_rows)
+        self.assertIn("Daily Relative Intensity (Avg Effort)", chart_rows)
+        self.assertLess(
+            chart_rows["Training Day Pattern"],
+            chart_rows["Daily Relative Intensity (Avg Effort)"],
+        )
+        wb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

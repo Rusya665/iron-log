@@ -216,16 +216,14 @@ def initialize_data_source(use_real: bool) -> None:
             except Exception as e:
                 print(f"Warning: could not load profiles.json: {e}")
 
-        if sessions_dir not in sys.path:
-            sys.path.insert(0, sessions_dir)
+        from core.session_loader import load_session_chain
 
         try:
-            import sessions
-
-            USER_DATA = sessions.USER_DATA
-            BODYMASS_LOG = sessions.BODYMASS_LOG
-        except ImportError:
-            print(f"CRITICAL ERROR: Could not import 'sessions.py' from {sessions_dir}")
+            chain = load_session_chain(sessions_dir)
+            USER_DATA = chain.merged_user_data
+            BODYMASS_LOG = chain.merged_bodymass_log
+        except Exception as e:
+            print(f"CRITICAL ERROR: Could not import 'sessions.py' from {sessions_dir}: {e}")
             sys.exit(1)
     else:
         print(
